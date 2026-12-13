@@ -1,0 +1,46 @@
+name: Publish website to IPFS
+on:
+  push:
+    branches: [main]
+    paths: ['index.html']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ipfs-production
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pin only the self-contained homepage
+        env:
+          PINATA_JWT: ${{ secrets.PINATA_JWT }}
+        run: |
+          set -euo pipefail
+          test -s index.html && test ! -L index.html || exit 1
+          if [[ -z "$PINATA_JWT" ]]; then
+            echo "::error::Add PINATA_JWT in repository Actions secrets and rerun."
+            exit 1
+          fi
+          response=$(curl --fail --silent --show-error --max-time 90 \
+            -H "Authorization: Bearer $PINATA_JWT" \
+            -F 'file=@index.html;filename=site/index.html;type=text/html' \
+            -F 'pinataOptions={"cidVersion":1}' \
+            -F "pinataMetadata={\"name\":\"coldstoragewallet-$GITHUB_SHA\"}" \
+            https://api.pinata.cloud/pinning/pinFileToIPFS)
+          cid=$(jq -er '.IpfsHash | select(test("^bafy[a-z2-7]{55}$"))' <<<"$response")
+          echo "CID=$cid" >> "$GITHUB_ENV"
+          echo "Pinned $GITHUB_SHA as $cid. Domain record unchanged." >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify public directory and homepage bytes
+        run: |
+          set -euo pipefail
+          url="https://ipfs.io/ipfs/$CID/index.html"
+          curl -fsSL --retry 3 --max-time 45 "$url" -o "$RUNNER_TEMP/public.html"
+          cmp index.html "$RUNNER_TEMP/public.html"
+          echo "Verified [published homepage]($url). Use directory CID $CID for Unstoppable." >> "$GITHUB_STEP_SUMMARY"
