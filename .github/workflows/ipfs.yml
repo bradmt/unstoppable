@@ -40,7 +40,12 @@ jobs:
       - name: Verify public directory and homepage bytes
         run: |
           set -euo pipefail
-          url="https://ipfs.io/ipfs/$CID/index.html"
-          curl -fsSL --retry 3 --max-time 45 "$url" -o "$RUNNER_TEMP/public.html"
-          cmp index.html "$RUNNER_TEMP/public.html"
-          echo "Verified [published homepage]($url). Use directory CID $CID for Unstoppable." >> "$GITHUB_STEP_SUMMARY"
+          for gateway in salmon-realistic-felidae-466.mypinata.cloud ipfs.io dweb.link; do
+            url="https://$gateway/ipfs/$CID/index.html"
+            if curl -fsSL --proto '=https' --max-time 30 "$url" -o "$RUNNER_TEMP/public.html" && cmp -s index.html "$RUNNER_TEMP/public.html"; then
+              echo "Verified [published homepage]($url). Use directory CID $CID for Unstoppable." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          done
+          echo "::error::Pinned $CID but public bytes could not be verified."
+          exit 1
