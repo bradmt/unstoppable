@@ -2,7 +2,7 @@ name: Publish website to IPFS
 on:
   push:
     branches: [main]
-    paths: ['index.html']
+    paths: ['index.html', '.github/workflows/ipfs.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -13,7 +13,7 @@ jobs:
   publish:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,14 +38,25 @@ jobs:
           echo "CID=$cid" >> "$GITHUB_ENV"
           echo "Pinned $GITHUB_SHA as $cid. Domain record unchanged." >> "$GITHUB_STEP_SUMMARY"
       - name: Verify public directory and homepage bytes
+        id: verify
         run: |
           set -euo pipefail
-          for gateway in salmon-realistic-felidae-466.mypinata.cloud ipfs.io dweb.link; do
-            url="https://$gateway/ipfs/$CID/index.html"
-            if curl -fsSL --proto '=https' --max-time 30 "$url" -o "$RUNNER_TEMP/public.html" && cmp -s index.html "$RUNNER_TEMP/public.html"; then
-              echo "Verified [published homepage]($url). Use directory CID $CID for Unstoppable." >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
+          for delay in 0 15 30 60; do
+            sleep "$delay"
+            for gateway in salmon-realistic-felidae-466.mypinata.cloud ipfs.io dweb.link; do
+              url="https://$gateway/ipfs/$CID/index.html"
+              if curl -fsSL --proto '=https' --max-time 20 "$url" -o "$RUNNER_TEMP/public.html" && cmp -s index.html "$RUNNER_TEMP/public.html"; then
+                echo "Verified [published homepage]($url). Use directory CID $CID for Unstoppable." >> "$GITHUB_STEP_SUMMARY"
+                echo "verified=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            done
           done
-          echo "::error::Pinned $CID but public bytes could not be verified."
+          echo "verified=false" >> "$GITHUB_OUTPUT"
+          echo "::warning::Pinned $CID but public bytes could not be verified after retries. Do not update domain."
+          echo "Pin succeeded; public verification pending. Do not update domain to $CID." >> "$GITHUB_STEP_SUMMARY"
+      - name: Require verified deployment
+        if: steps.verify.outputs.verified != 'true'
+        run: |
+          echo "::error::Public verification remains incomplete; domain unchanged."
           exit 1
