@@ -13,7 +13,7 @@ jobs:
   publish:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,11 +41,95 @@ jobs:
         id: verify
         run: |
           set -euo pipefail
+          # Use raw, content-addressed blocks to avoid HTML-serving restrictions.
+          # The fallback still requires byte-for-byte equality; never accept a
+          # gateway error or browser bootstrap document as the website.
+          cat > "$RUNNER_TEMP/verify_ipfs.py" <<'PY'
+          import base64, hashlib, os, pathlib, subprocess, sys
+          
+          def cid_bytes(text):
+              text = text[1:].upper()
+              return base64.b32decode(text + "=" * ((-len(text)) % 8))
+          
+          def cid_text(value):
+              return "b" + base64.b32encode(value).decode().lower().rstrip("=")
+          
+          def varint(buf, pos):
+              result = 0
+              for shift in range(0, 70, 7):
+                  byte = buf[pos]
+                  pos += 1
+                  result |= (byte & 127) << shift
+                  if byte < 128:
+                      return result, pos
+              raise ValueError("invalid varint")
+          
+          def fields(buf):
+              pos = 0
+              while pos < len(buf):
+                  key, pos = varint(buf, pos)
+                  number, wire = key >> 3, key & 7
+                  if wire == 0:
+                      value, pos = varint(buf, pos)
+                  elif wire == 2:
+                      length, pos = varint(buf, pos)
+                      if length > len(buf) - pos:
+                          raise ValueError("truncated field")
+                      value = buf[pos:pos + length]
+                      pos += length
+                  else:
+                      raise ValueError("unexpected wire type")
+                  yield number, value
+          
+          def raw_block(origin, cid, codec, limit):
+              if cid[:4] != bytes([1, codec, 0x12, 0x20]) or len(cid) != 36:
+                  raise ValueError("unsupported CID")
+              url = f"https://{origin}/ipfs/{cid_text(cid)}?format=raw"
+              result = subprocess.run([
+                  "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+                  "--max-time", "20", "--max-filesize", str(limit),
+                  "-H", "Accept: application/vnd.ipld.raw", url
+              ], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=23)
+              block = result.stdout
+              if len(block) > limit or hashlib.sha256(block).digest() != cid[4:]:
+                  raise ValueError("block digest mismatch")
+              return block
+          
+          def verify(origin):
+              root = cid_bytes(os.environ["CID"])
+              directory = list(fields(raw_block(origin, root, 0x70, 65536)))
+              data = [value for number, value in directory if number == 1]
+              if len(data) != 1 or (1, 1) not in list(fields(data[0])):
+                  raise ValueError("root is not a UnixFS directory")
+              links = [list(fields(value)) for number, value in directory if number == 2]
+              if len(links) != 1 or (2, b"index.html") not in links[0]:
+                  raise ValueError("expected one index.html directory entry")
+              child = [value for number, value in links[0] if number == 1]
+              if len(child) != 1:
+                  raise ValueError("missing file link")
+              actual = raw_block(origin, child[0], 0x55, 262144)
+              if actual != pathlib.Path("index.html").read_bytes():
+                  raise ValueError("homepage differs from checked-out source")
+          
+          try:
+              verify(sys.argv[1])
+              print("Cryptographically verified directory and exact homepage bytes.")
+          except (ValueError, IndexError, TypeError, OSError, subprocess.SubprocessError) as exc:
+              print("Raw public verification unavailable:", type(exc).__name__)
+              sys.exit(1)
+          PY
           for delay in 0 15 30 60; do
             sleep "$delay"
-            for gateway in salmon-realistic-felidae-466.mypinata.cloud ipfs.io dweb.link; do
+            for gateway in gateway-v3.pinata.cloud trustless-gateway.link; do
+              if python3 "$RUNNER_TEMP/verify_ipfs.py" "$gateway"; then
+                echo "Verified directory CID and exact source bytes via $gateway. Use $CID for Unstoppable." >> "$GITHUB_STEP_SUMMARY"
+                echo "verified=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            done
+            for gateway in w3s.link ipfs.io; do
               url="https://$gateway/ipfs/$CID/index.html"
-              if curl -fsSL --proto '=https' --max-time 20 "$url" -o "$RUNNER_TEMP/public.html" && cmp -s index.html "$RUNNER_TEMP/public.html"; then
+              if curl -fsSL --proto '=https' --proto-redir '=https' --max-time 20 "$url" -o "$RUNNER_TEMP/public.html" && cmp -s index.html "$RUNNER_TEMP/public.html"; then
                 echo "Verified [published homepage]($url). Use directory CID $CID for Unstoppable." >> "$GITHUB_STEP_SUMMARY"
                 echo "verified=true" >> "$GITHUB_OUTPUT"
                 exit 0
