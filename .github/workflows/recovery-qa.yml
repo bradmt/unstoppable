@@ -1,0 +1,123 @@
+name: Offline recovery QA
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths: ['index.html', '.github/workflows/recovery-qa.yml']
+permissions:
+  contents: read
+jobs:
+  recovery:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.repository.visibility == 'public'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Install browser test dependency
+        run: |
+          python -m pip install --disable-pip-version-check playwright==1.57.0
+          python -m playwright install --with-deps chromium
+      - name: Test exact homepage offline
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib
+          from playwright.sync_api import sync_playwright
+
+          source = Path("index.html").resolve()
+          print("Homepage SHA256:", hashlib.sha256(source.read_bytes()).hexdigest())
+          url = source.as_uri()
+          presets = {
+              "lab-loss": ("2 distinct keys available", "Signing threshold met", "rebuild and sign"),
+              "lab-loss-both": ("2 distinct keys available", "Signing threshold met", "Rebuilding is uncertain"),
+              "lab-watch": ("0 distinct keys available", "Need 2 more", "watch-only"),
+              "lab-copy": ("Both copies sign as A", "1 distinct key available", "Need 1 more"),
+              "lab-reset": ("3 distinct keys available", "Signing threshold met", "rebuild and sign"),
+          }
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              for width in (320, 375, 1280):
+                  ctx = browser.new_context(viewport={"width": width, "height": 900}, offline=True, reduced_motion="reduce")
+                  page = ctx.new_page()
+                  errors, external = [], []
+                  page.on("pageerror", lambda e: errors.append(str(e)))
+                  page.on("request", lambda req: external.append(req.url) if req.url.startswith(("http:", "https:")) else None)
+                  page.goto(url)
+                  assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), f"horizontal overflow at {width}"
+                  ids = page.locator("[id]").evaluate_all("(nodes) => nodes.map(n => n.id)")
+                  assert len(ids) == len(set(ids)), "duplicate HTML IDs"
+                  assert page.locator("input:not([type=checkbox]), textarea, select, form, [contenteditable=true]").count() == 0, "unexpected input"
+                  page.locator("#lab-config").focus()
+                  page.keyboard.press("Tab")
+                  assert page.locator("#lab-registration summary").evaluate("(e) => document.activeElement === e"), "registration exercise not reachable by Tab"
+                  page.keyboard.press("Enter")
+                  assert page.locator("#lab-registration").evaluate("(e) => e.open")
+                  assert page.locator("#lab-registration p").first.is_visible()
+                  page.keyboard.press("Space")
+                  assert not page.locator("#lab-registration").evaluate("(e) => e.open")
+                  for ident, expected in presets.items():
+                      page.locator("#" + ident).focus()
+                      page.keyboard.press("Enter")
+                      result = page.locator("#lab-result").inner_text()
+                      assert all(fragment in result for fragment in expected), (ident, result)
+                  checks = page.locator("#lab fieldset input")
+                  config = page.locator("#lab-config")
+                  for mask in range(8):
+                      for j in range(3):
+                          checks.nth(j).set_checked(bool(mask & (1 << j)))
+                      for backed_up in (False, True):
+                          config.set_checked(backed_up)
+                          n = mask.bit_count()
+                          result = page.locator("#lab-result").inner_text()
+                          assert f"{n} distinct key" in result, (mask, backed_up, result)
+                          assert ("Signing threshold met" in result) == (n >= 2)
+                          if backed_up:
+                              assert ("rebuild and sign" if n >= 2 else "watch-only") in result
+                          else:
+                              assert ("original policy" if n == 3 else "Rebuilding is uncertain") in result
+                  page.locator("#lab-reset").focus()
+                  page.keyboard.press("Enter")
+                  checklist = page.locator("#review input[type=checkbox]")
+                  assert checklist.count() == 7
+                  for i in range(7):
+                      checklist.nth(i).focus()
+                      page.keyboard.press("Space")
+                      assert page.locator("#progress").evaluate("(e) => e.value") == i + 1
+                  page.locator("#reset").focus()
+                  page.keyboard.press("Enter")
+                  assert page.locator("#progress").evaluate("(e) => e.value") == 0
+                  filters = page.locator("#finder-filters input")
+                  cards = page.locator("#finder-results article")
+                  assert cards.count() == 5
+                  for i in range(filters.count()):
+                      f = filters.nth(i)
+                      value = f.get_attribute("value")
+                      f.focus()
+                      page.keyboard.press("Space")
+                      visible = cards.evaluate_all("(nodes) => nodes.filter(n => !n.hidden).map(n => n.dataset.features)")
+                      expected = cards.evaluate_all("(nodes) => nodes.map(n => n.dataset.features)").copy()
+                      assert visible == [v for v in expected if value in v.split()]
+                      f.focus()
+                      page.keyboard.press("Space")
+                  page.locator("#finder-reset").focus()
+                  page.keyboard.press("Enter")
+                  assert cards.evaluate_all("(nodes) => nodes.every(n => !n.hidden)")
+                  assert not errors, errors
+                  assert not external, "Unexpected external requests in offline file mode"
+                  assert page.evaluate("document.querySelectorAll('script[data-cf-beacon]').length") == 0
+                  ctx.close()
+                  fallback = browser.new_context(viewport={"width": width, "height": 900}, offline=True, java_script_enabled=False, reduced_motion="reduce")
+                  fallback_page = fallback.new_page()
+                  fallback_page.goto(url)
+                  summary = fallback_page.locator("#lab-registration summary")
+                  summary.focus()
+                  fallback_page.keyboard.press("Enter")
+                  assert fallback_page.locator("#lab-registration p").first.is_visible(), "native disclosure fails without JavaScript"
+                  fallback_page.keyboard.press("Space")
+                  assert not fallback_page.locator("#lab-registration p").first.is_visible()
+                  fallback.close()
+                  print(f"PASS {width}px: 5 presets, 16 recovery states, checklist, filters, native disclosure, no network or JS errors")
+              browser.close()
+          PY
